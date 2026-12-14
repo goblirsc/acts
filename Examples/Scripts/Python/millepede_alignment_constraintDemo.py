@@ -36,8 +36,8 @@ from alignmentExampleUtils import (
     getTelescopeDetector,
     addMisalignmentDeco,
     addTrackingSequence,
-    generateRandomisedShifts,
     addAlignmentCorrections,
+    telescopeGeoIds,
 )
 
 
@@ -175,12 +175,15 @@ def main():
         or "res" in args.validPlots
     )
 
+    # geometry identifiers of the telescope modules to align
+    # (no fixed modules in this example)
+    alignedModuleIds = telescopeGeoIds(args.nLayers)
+
     # generate misalignment map
     injectedMisalignments = generateRandomisedShifts(
-        layersToTouch=range(args.nLayers),
+        alignedModuleIds,
         amplitudeShift=args.sigmaTranslation,
         amplitudeRot=args.sigmaRotation,
-        fixedLayerList=[],
     )
 
     # book an output folder
@@ -507,9 +510,8 @@ def main():
         detector,
         trackingGeometry,
         res_MPII_constraints,
-        args.nLayers,
-        set({}),
-        -1.0,
+        alignedModuleIds,
+        signConvention=-1.0,
     )
     addTrackingSequence(
         sCorrCons,
@@ -535,9 +537,8 @@ def main():
         detector,
         trackingGeometry,
         res_MPII_softMode,
-        args.nLayers,
-        set({}),
-        -1.0,
+        alignedModuleIds,
+        signConvention=-1.0,
     )
     addTrackingSequence(
         sCorrSoftMode,
@@ -578,7 +579,7 @@ def main():
     if "res" in args.validPlots:
         drawResiduals(
             scenarios,
-            args.nLayers,
+            alignedModuleIds,
             outputDir / "UnbiasedResiduals",
             extraText=extraText,
         )

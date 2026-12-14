@@ -27,6 +27,7 @@ from acts.examples.simulation import (
     ParticleConfig,
     ParticleSelectorConfig,
     addParticleGun,
+    addGenParticleSelection,
     addFatras,
     addDigitization,
     addDigiParticleSelection,
@@ -43,27 +44,71 @@ from acts.examples.reconstruction import (
     SeedFinderConfigArg,
     SeedFinderOptionsArg,
     SeedingAlgorithm,
+    addAmbiguityResolution,
+    AmbiguityResolutionConfig,
     CkfConfig,
     addCKFTracks,
     TrackSelectorConfig,
+    addVertexFitting,
+    VertexFinder,
 )
 
+from acts.examples.odd import getOpenDataDetector, getOpenDataDetectorDirectory
 
-# helper class for a telescope misalignment injection.
-class telescopeMisalignment:
-    def __init__(self, layer, fixedLayerList=[], nDofPerLayer=6):
-        self.ID = acts.GeometryIdentifier(layer=2 * layer + 2, volume=1, sensitive=1)
-        # sensitive layers on telescope count in steps of 2
-        # each has nDofPerLayer indices
-        # each fixed layer is skipped
-        self.startIndex = (
-            nDofPerLayer * (layer - len([l for l in fixedLayerList if l < layer])) + 1
-        )
+# Number of alignment degrees of freedom per module
+# (tx, ty, tz, rx, ry, rz), each with its own Millepede label
+nDofPerModule = 6
 
 
-class telescopeLocal6Dof(telescopeMisalignment):
-    def __init__(self, layer, shift, rot, fixedLayerList=[], nDofPerLayer=6):
-        super().__init__(layer, fixedLayerList, nDofPerLayer)
+# Convert an acts.GeometryIdentifier or a (volume, layer, sensitive) tuple
+# into an acts.GeometryIdentifier
+def toGeoId(geoId):
+    if isinstance(geoId, acts.GeometryIdentifier):
+        return geoId
+    volume, layer, sensitive = geoId
+    return acts.GeometryIdentifier(volume=volume, layer=layer, sensitive=sensitive)
+
+
+# Geometry identifier of the sensitive surface of a telescope layer.
+# The "layer" field of the telescope moves in steps of 2 for each
+# module (2,4,6,... for layer indices 0,1,2,...), everything is in volume 1.
+def telescopeGeoId(layer):
+    return acts.GeometryIdentifier(volume=1, layer=2 * layer + 2, sensitive=1)
+
+
+# Geometry identifiers of the telescope layers. layers is either the
+# number of layers (-> layer indices 0..layers-1) or a list of layer indices.
+def telescopeGeoIds(layers):
+    if isinstance(layers, int):
+        layers = range(layers)
+    return [telescopeGeoId(l) for l in layers]
+
+
+# Map from geometry identifier value to the first Millepede label of
+# each aligned module, following the numbering of the
+# MillePedeAlignmentSandbox: the aligned modules are sorted by their
+# geometry identifier, the fixed ones are skipped, and every remaining
+# module receives nDofPerModule consecutive labels, starting at 1.
+# geoIds: all modules passed to the alignment (alignable + fixed)
+# fixedModules: the modules kept fixed in the fit
+def alignmentStartLabels(geoIds, fixedModules=(), nDof=nDofPerModule):
+    fixed = {toGeoId(g).value for g in fixedModules}
+    values = sorted({toGeoId(g).value for g in geoIds} - fixed)
+    return {v: nDof * i + 1 for i, v in enumerate(values)}
+
+
+# helper class for a module misalignment injection.
+# startIndex is the first Millepede label of the module
+# (see alignmentStartLabels)
+class moduleMisalignment:
+    def __init__(self, geoID, startIndex):
+        self.ID = toGeoId(geoID)
+        self.startIndex = startIndex
+
+
+class moduleLocal6Dof(moduleMisalignment):
+    def __init__(self, geoID, shift, rot, startIndex):
+        super().__init__(geoID, startIndex)
         self.shift = shift
         self.rot = rot
         self.indexShift = self.startIndex
@@ -106,48 +151,64 @@ class telescopeLocal6Dof(telescopeMisalignment):
         )
 
 
+# Generate random 6-dof misalignments for the modules in geoIds
+# (acts.GeometryIdentifier or (volume, layer, sensitive) tuples, e.g.
+# from telescopeGeoIds). Fixed modules are not misaligned.
+# Random values are drawn for all modules in the order given, so the
+# shift of a module does not depend on which others are fixed.
+# The Millepede labels assume that geoIds is the full set of modules
+# passed to the alignment (see alignmentStartLabels).
 def generateRandomisedShifts(
-    layersToTouch: list, amplitudeShift=50.0e-3, amplitudeRot=1.0e-4, fixedLayerList=[]
+    geoIds: list,
+    amplitudeShift=50.0e-3,
+    amplitudeRot=1.0e-4,
+    fixedModules=(),
+    seed=42,
 ):
-    rng = np.random.default_rng(seed=42)  # what else
-    shifts = rng.normal(0, amplitudeShift, size=3 * len(layersToTouch))
-    rots = rng.normal(0, amplitudeRot, size=3 * len(layersToTouch))
-    shifts = shifts.reshape((len(layersToTouch), 3))
-    rots = rots.reshape((len(layersToTouch), 3))
+    geoIds = [toGeoId(g) for g in geoIds]
+    startLabels = alignmentStartLabels(geoIds, fixedModules)
+    rng = np.random.default_rng(seed=seed)
+    shifts = rng.normal(0, amplitudeShift, size=3 * len(geoIds))
+    rots = rng.normal(0, amplitudeRot, size=3 * len(geoIds))
+    shifts = shifts.reshape((len(geoIds), 3))
+    rots = rots.reshape((len(geoIds), 3))
     return [
-        telescopeLocal6Dof(
-            layer=l,
+        moduleLocal6Dof(
+            geoID=g,
             shift=acts.Vector3(shifts[i]),
             rot=acts.Vector3(rots[i]),
-            fixedLayerList=fixedLayerList,
+            startIndex=startLabels[g.value],
         )
-        for i, l in enumerate(layersToTouch)
-        if not l in fixedLayerList
+        for i, g in enumerate(geoIds)
+        if g.value in startLabels
     ]
 
 
 # Parse a set of Millepede-parameters generated in a
 # prior alignment fit and convert them to alignment
 # generators to emulate a run with updated alignment.
+# geoIds / fixedModules: the modules passed to the alignment fit,
+# as for generateRandomisedShifts
 def addAlignmentCorrections(
     s,
     detector,
     trackingGeometry,
     correctionsFromFit: list,
-    nLayers=10,
-    fixedLayerList=[],
+    geoIds: list,
+    fixedModules=(),
     signConvention=1.0,
-    nDofPerLayer=6,
 ):
     generators = {}
-    for layer in range(nLayers):
-        if layer in fixedLayerList:
+    startLabels = alignmentStartLabels(geoIds, fixedModules)
+    for geoId in geoIds:
+        geoId = toGeoId(geoId)
+        if geoId.value not in startLabels:
             continue
         trans = acts.Vector3(0.0, 0.0, 0.0)
         rot = acts.Vector3(0.0, 0.0, 0.0)
-        tele = telescopeLocal6Dof(layer, trans, rot, fixedLayerList)
-        tele.readBackFromResults(correctionsFromFit, signConvention)
-        tele.addToGenerator(generators)
+        module = moduleLocal6Dof(geoId, trans, rot, startLabels[geoId.value])
+        module.readBackFromResults(correctionsFromFit, signConvention)
+        module.addToGenerator(generators)
 
     # now add some boilerplate code to make this happen
     alignDecoConfig = AlignmentDecorator.Config()
@@ -165,13 +226,11 @@ def addAlignmentCorrections(
     s.addContextDecorator(alignDeco)
 
 
-def makeFixedModules(fixedLayers):
-    return set(
-        {
-            acts.GeometryIdentifier(layer=2 * l + 2, volume=1, sensitive=1)
-            for l in fixedLayers
-        }
-    )
+# Set of geometry identifiers of the modules to fix
+# (acts.GeometryIdentifier or (volume, layer, sensitive) tuples),
+# e.g. makeFixedModules(telescopeGeoIds(args.fixLayers))
+def makeFixedModules(geoIds):
+    return {toGeoId(g) for g in geoIds}
 
 
 # Helper to instantiate a telescope detector.
@@ -205,7 +264,6 @@ def addMisalignmentDeco(detector, trackingGeometry, misalignments, seq):
     generators = {}
     for m in misalignments:
         m.addToGenerator(generators)
-    print(generators)
 
     # now add some boilerplate code to make this happen
     alignDecoConfig = AlignmentDecorator.Config()
@@ -332,4 +390,203 @@ def addTrackingSequence(s, field, detector, outputDirPerf=".", writePerf=True):
         writePerformance=writePerf,
         writeTrackSummary=writePerf,
         writeTrackStates=writePerf,
+    )
+
+
+def addODDSequence(
+    s,
+    field,
+    detector,
+    outputDirPerf=".",
+    writePerf=True,
+    material_config=None,
+    digi_config=None,
+):
+
+    rnd = acts.examples.RandomNumbers(seed=42)
+    outputDir = outputDirPerf
+    geoDir = getOpenDataDetectorDirectory()
+    actsDir = Path(__file__).parent.parent.parent.parent
+    # acts.examples.dump_args_calls()  # show python binding calls
+
+    oddDigiConfig = (
+        digi_config
+        if digi_config
+        else actsDir / "Examples/Configs/odd-digi-smearing-config.json"
+    )
+
+    oddSeedingSel = actsDir / "Examples/Configs/odd-seeding-config.json"
+
+    trackingGeometry = detector.trackingGeometry()
+    decorators = detector.contextDecorators()
+
+    u = acts.UnitConstants
+    if True:
+        addParticleGun(
+            s,
+            MomentumConfig(
+                10 * u.GeV,
+                100 * u.GeV,
+                transverse=True,
+            ),
+            EtaConfig(-3.0, 3.0),
+            PhiConfig(0.0, 360.0 * u.degree),
+            ParticleConfig(4, acts.PdgParticle.eMuon, randomizeCharge=True),
+            vtxGen=acts.examples.GaussianDisplacedVertexPositionGenerator(
+                rMean=50.0,
+                rStdDev=50.0 * u.mm,
+                zMean=2,
+                zStdDev=55.5 * u.mm,
+                tMean=0,
+                tStdDev=1.0 * u.ns,
+            ),
+            multiplicity=10,
+            rnd=rnd,
+        )
+    else:
+        addPythia8(
+            s,
+            hardProcess=["Top:qqbar2ttbar=on"],
+            npileup=0,
+            vtxGen=acts.examples.GaussianDisplacedVertexPositionGenerator(
+                rMean=50.0,
+                rStdDev=50.0 * u.mm,
+                zMean=2,
+                zStdDev=55.5 * u.mm,
+                tMean=0,
+                tStdDev=5.0 * u.ns,
+            ),
+            rnd=rnd,
+            outputDirRoot=None,
+            outputDirCsv=None,
+        )
+
+    addGenParticleSelection(
+        s,
+        ParticleSelectorConfig(
+            rho=(0.0, 24 * u.mm),
+            absZ=(0.0, 1.0 * u.m),
+            eta=(-3.0, 3.0),
+            pt=(150 * u.MeV, None),
+        ),
+    )
+
+    addFatras(
+        s,
+        trackingGeometry,
+        field,
+        enableInteractions=True,
+        outputDirRoot=None,
+        outputDirCsv=None,
+        outputDirObj=None,
+        rnd=rnd,
+    )
+
+    addDigitization(
+        s,
+        trackingGeometry,
+        field,
+        digiConfigFile=oddDigiConfig,
+        outputDirRoot=None,
+        outputDirCsv=None,
+        rnd=rnd,
+    )
+
+    addDigiParticleSelection(
+        s,
+        ParticleSelectorConfig(
+            pt=(1.0 * u.GeV, None),
+            eta=(-3.0, 3.0),
+            measurements=(9, None),
+            removeNeutral=True,
+        ),
+    )
+
+    addSeeding(
+        s,
+        trackingGeometry,
+        field,
+        initialSigmas=[
+            1 * u.mm,
+            1 * u.mm,
+            1 * u.degree,
+            1 * u.degree,
+            0 * u.e / u.GeV,
+            1 * u.ns,
+        ],
+        initialSigmaQoverPt=0.1 * u.e / u.GeV,
+        initialSigmaPtRel=0.1,
+        initialVarInflation=[1.0] * 6,
+        particleHypothesis=acts.ParticleHypothesis.muon,
+        geoSelectionConfigFile=oddSeedingSel,
+        outputDirRoot=None,
+        outputDirCsv=None,
+        logLevel=acts.logging.INFO,
+    )
+
+    addCKFTracks(
+        s,
+        trackingGeometry,
+        field,
+        TrackSelectorConfig(
+            pt=(1.0 * u.GeV if False else 0.0, None),
+            absEta=(None, 3.0),
+            loc0=(-4.0 * u.mm, 4.0 * u.mm),
+            nMeasurementsMin=7,
+            maxHoles=2,
+            maxOutliers=2,
+        ),
+        CkfConfig(
+            chi2CutOffMeasurement=15.0,
+            chi2CutOffOutlier=25.0,
+            numMeasurementsCutOff=2,
+            seedDeduplication=True,
+            stayOnSeed=True,
+            pixelVolumes=[16, 17, 18],
+            stripVolumes=[23, 24, 25],
+            maxPixelHoles=1,
+            maxStripHoles=2,
+            constrainToVolumes=[
+                2,  # beam pipe
+                32,
+                4,  # beam pip gap
+                16,
+                17,
+                18,  # pixel
+                20,  # PST
+                23,
+                24,
+                25,  # short strip
+                26,
+                8,  # long strip gap
+                28,
+                29,
+                30,  # long strip
+            ],
+        ),
+        outputDirRoot=outputDir if writePerf else None,
+        writePerformance=writePerf,
+        writeTrackSummary=writePerf,
+        writeTrackStates=writePerf,
+        outputDirCsv=None,
+        writeCovMat=True,
+        logLevel=acts.logging.INFO,
+    )
+
+    addAmbiguityResolution(
+        s,
+        AmbiguityResolutionConfig(
+            maximumSharedHits=3, maximumIterations=1000000, nMeasurementsMin=7
+        ),
+        outputDirRoot=outputDir if writePerf else None,
+        outputDirCsv=None,
+        writeCovMat=True,
+    )
+
+    addVertexFitting(
+        s,
+        field,
+        vertexFinder=VertexFinder.AMVF,
+        outputDirRoot=outputDir if writePerf else None,
+        outputDirCsv=None,
     )

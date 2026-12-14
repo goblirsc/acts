@@ -65,26 +65,30 @@ ProcessCode MillePedeAlignmentSandbox::initialize() {
   // sorting.
   std::vector<std::pair<Acts::GeometryIdentifier, const Acts::Surface*>>
       sortedGeo;
-  sortedGeo.insert(sortedGeo.end(),
-                   m_trackingGeometry->geoIdSurfaceMap().begin(),
-                   m_trackingGeometry->geoIdSurfaceMap().end());
-  std::sort(
-      sortedGeo.begin(), sortedGeo.end(),
-      [&](const std::pair<Acts::GeometryIdentifier, const Acts::Surface*>& lhs,
-          const std::pair<Acts::GeometryIdentifier, const Acts::Surface*>&
-              rhs) { return (lhs.first.layer() < rhs.first.layer()); });
+  if (m_cfg.modulesToAlign.empty()) {
+    sortedGeo.insert(sortedGeo.end(),
+                     m_trackingGeometry->geoIdSurfaceMap().begin(),
+                     m_trackingGeometry->geoIdSurfaceMap().end());
+  } else {
+    sortedGeo.reserve(m_cfg.modulesToAlign.size());
+    for (const Acts::GeometryIdentifier& ID : m_cfg.modulesToAlign) {
+      auto found = m_trackingGeometry->findSurface(ID);
+      if (found == nullptr) {
+        ACTS_ERROR("Found no surface for the identifier "
+                   << ID << " passed in the alignables list");
+        continue;
+      }
+      sortedGeo.push_back({ID, found});
+    }
+  }
 
+  std::sort(sortedGeo.begin(), sortedGeo.end());
   std::unordered_map<const Acts::Surface*, std::size_t> indexedAlignSurfaces;
-  m_firstSurf = nullptr;
   unsigned int iSurface = 0;
   for (auto& [geoID, surface] : sortedGeo) {
     // only consider sensitive surfaces
     if (!surface->isSensitive()) {
       continue;
-    }
-    // use the first sensitive surface as trajectory reference in the kalman
-    if (m_firstSurf == nullptr) {
-      m_firstSurf = surface;
     }
     if (!m_cfg.fixModules.contains(geoID)) {
       m_indexedAlignSurfaces.emplace(surface, iSurface);
@@ -136,10 +140,6 @@ ProcessCode MillePedeAlignmentSandbox::execute(
   extensions.surfaceAccessor
       .connect<&ActsExamples::IndexSourceLinkSurfaceAccessor::operator()>(
           &slack);
-  TrackFitterOptions kfOptions(
-      ctx.recoGeoContext, ctx.magFieldContext, ctx.calibContext, extensions,
-      Acts::PropagatorPlainOptions(ctx.recoGeoContext, ctx.magFieldContext),
-      m_firstSurf);
 
   // loop over tracks in the event
   std::vector<Acts::SourceLink> trackSourceLinks;
@@ -147,6 +147,10 @@ ProcessCode MillePedeAlignmentSandbox::execute(
     // for starting parameters for the re-fit, ask the
     // existing CKF track
     Acts::BoundTrackParameters refPar = track.createParametersAtReference();
+    TrackFitterOptions kfOptions(
+        ctx.recoGeoContext, ctx.magFieldContext, ctx.calibContext, extensions,
+        Acts::PropagatorPlainOptions(ctx.recoGeoContext, ctx.magFieldContext),
+        &(refPar.referenceSurface()));
 
     // replace the covariance from the earlier track fit by a set of
     // large uncertainties to avoid constraining the re-fit to the

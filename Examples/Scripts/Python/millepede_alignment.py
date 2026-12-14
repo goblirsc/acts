@@ -34,8 +34,8 @@ from acts.mille import (
     MillePedeSteeringConfig,
 )
 from alignmentExampleUtils import (
-    telescopeLocal6Dof,
     makeFixedModules,
+    telescopeGeoIds,
     generateRandomisedShifts,
     getTelescopeDetector,
     addMisalignmentDeco,
@@ -185,13 +185,18 @@ def main():
         or "res" in args.validPlots
     )
 
+    # Geometry identifiers of the telescope modules to align,
+    # and of the user-fixed layers
+    alignedModuleIds = telescopeGeoIds(args.nLayers)
+    fixedModuleIds = makeFixedModules(telescopeGeoIds(args.fixLayers))
+
     # Generate random alignment offsets from the passed
     # parameters
     injectedMisalignments = generateRandomisedShifts(
-        layersToTouch=range(args.nLayers),
+        alignedModuleIds,
         amplitudeShift=args.sigmaTranslation,
         amplitudeRot=args.sigmaRotation,
-        fixedLayerList=args.fixLayers,
+        fixedModules=fixedModuleIds,
     )
 
     # book the output dir
@@ -247,9 +252,6 @@ def main():
     addTrackingSequence(
         s, field, detector, outputDirPerf=outputDir, writePerf=needResiduals
     )
-
-    # Build a list of geoID for the user-fixed layers
-    fixedModuleIds = makeFixedModules(args.fixLayers)
 
     # Add our alignment sandbox (Mille writer,
     # ACTS-internal alignment
@@ -361,9 +363,9 @@ def main():
         detector,
         trackingGeometry,
         res_MillepedeII,
-        args.nLayers,
-        args.fixLayers,
-        -1.0,
+        alignedModuleIds,
+        fixedModules=fixedModuleIds,
+        signConvention=-1.0,
     )
 
     # Add single particle generation, FATRAS,
@@ -471,7 +473,7 @@ def main():
     if "res" in args.validPlots:
         drawResiduals(
             scenarios,
-            args.nLayers,
+            alignedModuleIds,
             outputDir / "UnbiasedResiduals",
             extraText=extraText,
         )

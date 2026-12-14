@@ -171,50 +171,144 @@ def telescopeDofLabels(numericalLabels, fixedModules=[]):
     return alphaNumLabels
 
 
+# Geometry identifier handling for the hit-level plots.
+# A geometry identifier can be given either as an acts.GeometryIdentifier
+# (or anything else with .volume / .layer / .sensitive attributes), or
+# as a (volume, layer, sensitive) tuple. In the tuple form, a component
+# set to None acts as a wildcard, e.g. (1, 2, None) selects all sensitive
+# surfaces of layer 2 in volume 1.
+# See Core/include/Acts/Geometry/GeometryIdentifier.hpp for the definition.
+def _geoIdTuple(geoId):
+    if all(hasattr(geoId, a) for a in ("volume", "layer", "sensitive")):
+        return (int(geoId.volume), int(geoId.layer), int(geoId.sensitive))
+    vol, lay, sen = geoId
+    return tuple(None if x is None else int(x) for x in (vol, lay, sen))
+
+
+def geoIdString(geoId):
+    vol, lay, sen = _geoIdTuple(geoId)
+    fmt = lambda x: "*" if x is None else str(x)
+    return f"vol={fmt(vol)}|lay={fmt(lay)}|sen={fmt(sen)}"
+
+
+# Above this many identifiers, plot titles only show their total
+# number instead of listing them (we may select thousands of modules)
+maxGeoIdsInTitle = 4
+
+
+# Plot title describing a selection of geometry identifiers: the
+# individual identifiers if there are at most maxIds of them, otherwise
+# just the total number of modules
+def geoIdTitle(geoIds, maxIds=None):
+    maxIds = maxGeoIdsInTitle if maxIds is None else maxIds
+    if len(geoIds) <= maxIds:
+        return ", ".join(geoIdString(g) for g in geoIds)
+    return f"{len(geoIds)} modules"
+
+
+def _geoIdFileTag(geoId):
+    vol, lay, sen = _geoIdTuple(geoId)
+    fmt = lambda x: "any" if x is None else str(x)
+    return f"vol{fmt(vol)}_lay{fmt(lay)}_sen{fmt(sen)}"
+
+
 # Read unbiased hit residuals (measurement - unbiased track prediction, in mm)
-# from a RootTrackStatesWriter ntuple, for hits on the given geometry layer IDs.
-def readUnbiasedHitResiduals(fname, geoLayers, tree="trackstates"):
+# from a RootTrackStatesWriter ntuple, for hits on any of the given
+# geometry identifiers (see _geoIdTuple for the accepted forms).
+def readUnbiasedHitResiduals(fname, geoIds, tree="trackstates"):
+    geoIds = [_geoIdTuple(g) for g in geoIds]
+    assert len(geoIds) > 0, "need at least one geometry identifier to select hits"
     ntuple = uproot.open(fname)[tree].arrays(
-        ["layer_id", "unbiased", "l_x_hit", "l_y_hit", "eLOC0_ubs", "eLOC1_ubs"]
+        [
+            "volume_id",
+            "layer_id",
+            "module_id",
+            "unbiased",
+            "l_x_hit",
+            "l_y_hit",
+            "eLOC0_ubs",
+            "eLOC1_ubs",
+        ]
     )
-    # construct layer mask, to select all layers we wish to include
-    layerMask = ntuple.layer_id == geoLayers[0]
-    for l in geoLayers[1:]:
-        layerMask = layerMask | (ntuple.layer_id == l)
+    # work on flat per-hit arrays - we flatten the selected residuals anyway
+    flat = {b: ak.to_numpy(ak.flatten(ntuple[b])) for b in ntuple.fields}
+    # construct the surface mask, to select all surfaces we wish to include:
+    # a hit is kept if it matches any of the identifiers
+    surfaceMask = _geoIdMask(
+        flat["volume_id"], flat["layer_id"], flat["module_id"], geoIds
+    )
     # add a requirement for an unbiased track fit to be stored
-    selection = ntuple.unbiased & layerMask
+    selection = flat["unbiased"].astype(bool) & surfaceMask
     # now calculate the residuals for the selection we specified
     out = {}
     for coord, (meas, pred) in {
         "loc0": ("l_x_hit", "eLOC0_ubs"),
         "loc1": ("l_y_hit", "eLOC1_ubs"),
     }.items():
-        r = ak.to_numpy(ak.flatten((ntuple[meas] - ntuple[pred])[selection])).astype(
-            float
-        )
+        r = (flat[meas][selection] - flat[pred][selection]).astype(float)
         out[coord] = r[np.isfinite(r)]
     return out
+
+
+# Bit layout of the (volume, layer, sensitive) fields in the packed key,
+# following Acts::GeometryIdentifier (volume / layer / sensitive masks)
+_geoIdShifts = (56, 36, 8)
+
+
+# Boolean mask of the hits (flat volume / layer / sensitive arrays) that
+# match any of the (volume, layer, sensitive) tuples in geoIds.
+# Each hit and identifier is packed into one integer key, so that the
+# matching is a single np.isin per wildcard pattern rather than one pass
+# over all hits per identifier. Wildcard (None) fields are left out of
+# the key; identifiers are grouped by which fields they leave out.
+def _geoIdMask(volume, layer, sensitive, geoIds):
+    fields = [np.asarray(x, dtype=np.uint64) for x in (volume, layer, sensitive)]
+    patterns = {}
+    for geoId in geoIds:
+        used = tuple(v is not None for v in geoId)
+        patterns.setdefault(used, []).append(geoId)
+    mask = np.zeros(len(fields[0]), dtype=bool)
+    for used, ids in patterns.items():
+        if not any(used):  # full wildcard: all hits
+            return np.ones(len(fields[0]), dtype=bool)
+        hitKeys = np.zeros(len(fields[0]), dtype=np.uint64)
+        idKeys = np.zeros(len(ids), dtype=np.uint64)
+        for i, (isUsed, shift) in enumerate(zip(used, _geoIdShifts)):
+            if not isUsed:
+                continue
+            hitKeys |= fields[i] << np.uint64(shift)
+            idKeys |= np.array([g[i] for g in ids], dtype=np.uint64) << np.uint64(shift)
+        mask |= np.isin(hitKeys, idKeys)
+    return mask
 
 
 # Superimpose the unbiased hit residual distributions of several
 # trackstates ntuples (e.g. before / after alignment).
 # files, formats: lists of equal length. Formats should at least include
 # 'label' (for the legend), plus any desired formatting args.
-# layers: telescope layer indices (0..nLayers-1)
+# geoIds: geometry identifiers of the surfaces to include, as
+#         acts.GeometryIdentifier or (volume, layer, sensitive) tuples
+#         (None = wildcard). For the telescope, use
+#         alignmentExampleUtils.telescopeGeoIds().
 # ranges: optional {"loc0": (lo, hi), "loc1": (lo, hi)} in um
+# title: optional plot title, defaults to geoIdTitle(geoIds), i.e. a listing
+#        of the identifiers, or only their number if there are more than
+#        maxGeoIdsInTitle of them
 def plotUnbiasedResiduals(
     files,
     formats,
-    layers,
+    geoIds,
     fname="UnbiasedResiduals",
     nBins=100,
     ranges=None,
     extraText=None,
+    title=None,
 ):
     assert len(files) == len(formats)
-    layers = list(layers)
-    geoLayers = [2 * l + 2 for l in layers]
-    data = [readUnbiasedHitResiduals(str(f), geoLayers) for f in files]
+    geoIds = list(geoIds)
+    data = [readUnbiasedHitResiduals(str(f), geoIds) for f in files]
+    if title is None:
+        title = geoIdTitle(geoIds)
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
     for ax, coord in zip(axes, ["loc0", "loc1"]):
@@ -229,7 +323,7 @@ def plotUnbiasedResiduals(
         _drawHistOverlay(ax, samples, formats, lo, hi, nBins, "um")
         ax.set_xlabel(f"Unbiased residual {coord} (meas - track) [um]", fontsize=13)
         ax.set_ylabel("Hits / bin", fontsize=13)
-        ax.set_title(f"Telescope layers {layers}", fontsize=11, loc="right")
+        ax.set_title(title, fontsize=11, loc="right")
     _finaliseFigure(fig, fname, extraText)
     return data
 
@@ -476,34 +570,38 @@ class PerformanceScenario:
         return {**self.fmt, "label": self.label}
 
 
-# plotting for unbiased residuals: one plot per layer (doSingleLayers)
-# and / or one with all layers combined (doCombinedLayers), in plotDir
+# plotting for unbiased residuals: one plot per geometry identifier
+# (doSingleSurfaces) and / or one with all of them combined
+# (doCombinedSurfaces), in plotDir.
+# geoIds: as for plotUnbiasedResiduals, e.g.
+#         alignmentExampleUtils.telescopeGeoIds(nLayers)
 def drawResiduals(
     scenarios,
-    nLayers=10,
+    geoIds,
     plotDir=Path("UnbiasedResiduals"),
-    doSingleLayers=True,
-    doCombinedLayers=True,
+    doSingleSurfaces=True,
+    doCombinedSurfaces=True,
     extraText=None,
 ):
     os.makedirs(plotDir, exist_ok=True)
+    geoIds = list(geoIds)
     files = [sc.trackStatesFile() for sc in scenarios]
     formats = [sc.format() for sc in scenarios]
-    if doSingleLayers:
-        for layer in range(nLayers):
+    if doSingleSurfaces:
+        for geoId in geoIds:
             plotUnbiasedResiduals(
                 files,
                 formats,
-                layers=[layer],
-                fname=Path(plotDir) / f"layer_{layer}",
+                geoIds=[geoId],
+                fname=Path(plotDir) / _geoIdFileTag(geoId),
                 extraText=extraText,
             )
-    if doCombinedLayers:
+    if doCombinedSurfaces:
         plotUnbiasedResiduals(
             files,
             formats,
-            layers=range(nLayers),
-            fname=Path(plotDir) / "allLayers",
+            geoIds=geoIds,
+            fname=Path(plotDir) / "allSurfaces",
             extraText=extraText,
         )
 
